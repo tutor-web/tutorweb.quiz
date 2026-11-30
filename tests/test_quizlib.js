@@ -232,6 +232,42 @@ function setTwConfig(twConfig) {
     global.window = Object.assign({}, global.window, { twConfig: twConfig });
 }
 
+/**
+  * window.twAds as the Cordova wrapper defines it - src/twads.js, which lives
+  * there and not here, so a plain web build has no ad layer at all.
+  *
+  * (result) is what showInterstitial() resolves with: true for an ad shown
+  * and dismissed, false for one that failed. Pass undefined for no twAds at
+  * all, which is the state setUp leaves behind.
+  *
+  * Returns a counter of how many ads were asked for since this call, which is
+  * the only way to tell "no ad was offered" from "one was offered and the
+  * dice or the SDK said no" - they are different claims about the student's
+  * experience, and only one of them interrupted them
+  */
+function setTwAds(result) {
+    var ads = { offered: 0 };
+
+    global.window = Object.assign({}, global.window, {
+        twAds: result === undefined ? undefined : {
+            showInterstitial: function () {
+                ads.offered += 1;
+                return Promise.resolve(result);
+            }
+        }
+    });
+    return ads;
+}
+
+// ad_prob is a lecture setting, and _withLecture re-reads the lecture every
+// call - so this takes effect on the next getNewQuestion
+function setAdProb(ls, prob) {
+    var lec = JSON.parse(ls.getItem('ut:lecture0'));
+
+    lec.settings.ad_prob = prob;
+    ls.setItem('ut:lecture0', JSON.stringify(lec));
+}
+
 // syncSubscriptions / syncLecture report their progress; nothing to do with it here
 function noProgress() {
     return;
@@ -382,11 +418,13 @@ module.exports.setUp = function (callback) {
     };
 
     setTwConfig({});
+    setTwAds(undefined);
     callback();
 };
 
 module.exports.tearDown = function (callback) {
     setTwConfig({});
+    setTwAds(undefined);
     callback();
 };
 
@@ -2012,6 +2050,238 @@ module.exports.test_setCurrentLecture_practiceAllowed = function (test) {
         test.done();
     }).catch(function (err) {
         console.log(err.stack);
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * getNewQuestion records what happened to the ad it offered on the entry
+  * for the question that followed it - see ANSWERCHAIN.rst 2
+  */
+module.exports.test_adSuccess = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+
+    aa.uuid = UT_UUID;
+
+    function aq() {
+        return JSON.parse(ls.getItem('ut:lecture0')).answerQueue;
+    }
+
+    // ad_prob 1, so the dice never take the decision out of our hands
+    return this.defaultLecture(quiz, { hist_sel: '0', ad_prob: '1' }).then(function () {
+        setTwAds(true);
+        return getQn(quiz, false);
+
+    // An ad was shown and dismissed before this question
+    }).then(function () {
+        test.equal(aq().length, 1);
+        test.strictEqual(aq()[0].ad_success, true);
+
+        // ...and the chain covers it, so it is not ours to revise later
+        test.strictEqual(answerchain.entryFields(aq()[0]).ad_success, true);
+        return setAns(quiz, 0);
+
+    }).then(function () {
+        setTwAds(false);
+        return getQn(quiz, false);
+
+    // An ad was due for this one and didn't show
+    }).then(function () {
+        test.equal(aq().length, 2);
+        test.strictEqual(aq()[1].ad_success, false);
+        test.strictEqual(aq()[0].ad_success, true, 'the sealed entry is left alone');
+        test.done();
+
+    })['catch'](function (err) {
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * The two ways an entry says no ad was shown, which are not the same claim:
+  * null for a device that has ads and skipped one, nothing at all for a
+  * device with no ad layer - see ANSWERCHAIN.rst 2
+  */
+module.exports.test_adSuccess_notShown = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var self = this;
+
+    aa.uuid = UT_UUID;
+
+    function aq() {
+        return JSON.parse(ls.getItem('ut:lecture0')).answerQueue;
+    }
+
+    // No twAds, as the standalone web build leaves it
+    return this.defaultLecture(quiz, { hist_sel: '0', ad_prob: '1' }).then(function () {
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.ok(!aq()[0].hasOwnProperty('ad_success'),
+            'no ad layer, so the entry says nothing about ads');
+        test.ok(!answerchain.entryFields(aq()[0]).hasOwnProperty('ad_success'),
+            'and the chain hashes it exactly as it did before the field existed');
+
+        // A device that does have ads, on a lecture that shows them rarely
+        // enough that this question got none
+        ls.removeItem('ut:lecture0');
+        setTwAds(true);
+        return self.defaultLecture(quiz, { hist_sel: '0', ad_prob: '0' });
+
+    }).then(function () {
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.strictEqual(aq()[0].ad_success, null, 'ads available, just not this time');
+        test.done();
+
+    })['catch'](function (err) {
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * An ad is per question, not per time the student opens one. Abandoning a
+  * question and coming back to it doesn't buy them another interstitial.
+  */
+module.exports.test_adSuccess_notOfferedTwice = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var ads;
+
+    aa.uuid = UT_UUID;
+
+    function aq() {
+        return JSON.parse(ls.getItem('ut:lecture0')).answerQueue;
+    }
+
+    return this.defaultLecture(quiz, { hist_sel: '0', ad_prob: '1' }).then(function () {
+        ads = setTwAds(true);
+        return getQn(quiz, false);
+
+    // Walk away without answering, and come back to it
+    }).then(function () {
+        test.equal(ads.offered, 1, 'an ad for the question when it was served');
+        ads = setTwAds(true);
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.equal(aq().length, 1, 'the same question, not a new allocation');
+        test.equal(ads.offered, 0, 'and no second ad for it');
+        test.strictEqual(aq()[0].ad_success, true);
+
+        // Answering it and moving on is a different question, so that one
+        // gets an ad of its own
+        return setAns(quiz, 0);
+    }).then(function () {
+        ads = setTwAds(true);
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.equal(aq().length, 2);
+        test.equal(ads.offered, 1);
+        test.done();
+
+    })['catch'](function (err) {
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * Only a *viewed* ad stops another being offered - one that failed showed
+  * the student nothing. So a question can be offered one again, and
+  * ad_success moves up to true if that one shows: what the field answers is
+  * whether an ad preceded this answer.
+  */
+module.exports.test_adSuccess_upgradesToViewed = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var ads;
+
+    aa.uuid = UT_UUID;
+
+    function aq() {
+        return JSON.parse(ls.getItem('ut:lecture0')).answerQueue;
+    }
+
+    return this.defaultLecture(quiz, { hist_sel: '0', ad_prob: '1' }).then(function () {
+        ads = setTwAds(false);
+        return getQn(quiz, false);
+
+    // An ad was due and didn't appear, so nothing interrupted them
+    }).then(function () {
+        test.equal(ads.offered, 1);
+        test.strictEqual(aq()[0].ad_success, false);
+
+        // Come back to it with the ads working
+        ads = setTwAds(true);
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.equal(aq().length, 1, 'still the same question');
+        test.equal(ads.offered, 1, 'a failed ad is no reason not to try again');
+        test.strictEqual(aq()[0].ad_success, true, 'and now one has been seen');
+
+        // ...and that is as far as it moves. ad_prob is still 1, so an ad
+        // would be offered now if anything but the viewed one stopped it
+        ads = setTwAds(true);
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.equal(ads.offered, 0, 'true is the end of it');
+        test.strictEqual(aq()[0].ad_success, true);
+        test.done();
+
+    })['catch'](function (err) {
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * ...and nothing walks ad_success backwards. An ad that wasn't due this time
+  * doesn't overwrite the record of one that was due and failed.
+  */
+module.exports.test_adSuccess_notDowngraded = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+
+    aa.uuid = UT_UUID;
+
+    function aq() {
+        return JSON.parse(ls.getItem('ut:lecture0')).answerQueue;
+    }
+
+    return this.defaultLecture(quiz, { hist_sel: '0', ad_prob: '1' }).then(function () {
+        setTwAds(false);
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.strictEqual(aq()[0].ad_success, false);
+
+        // Come back when the dice say no ad at all
+        setAdProb(ls, '0');
+        setTwAds(true);
+        return getQn(quiz, false);
+
+    }).then(function () {
+        test.equal(aq().length, 1, 'still the same question');
+        test.strictEqual(aq()[0].ad_success, false,
+            'an ad was due for this question once, and that is worth keeping');
+        test.done();
+
+    })['catch'](function (err) {
         test.fail(err);
         test.done();
     });

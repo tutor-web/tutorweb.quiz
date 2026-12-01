@@ -982,6 +982,38 @@ module.exports.test_setQuestionAnswer = function (test) {
         test.ok(args.a.hasOwnProperty("answer_time"));
         test.deepEqual(args.a.student_answer, { choice: 1, comments: "Boo!", rating: 50 });
 
+    // Answer, then rate in a separate step as page_quiz does: the answer inputs are
+    // disabled by then, so the rating form has no "answer". The choice should be kept
+    }).then(function (args) {
+        return(getQn(quiz, false));
+    }).then(function (args) {
+        return(setAns(quiz, [
+            { name: "answer", value: args.a.ordering.indexOf(1).toString() }
+        ]));
+    }).then(function (args) {
+        test.ok(!args.a.hasOwnProperty("answer_time"));
+        test.deepEqual(args.a.student_answer, { choice: 1 });
+        return(setAns(quiz, [
+            { name: "rating", value: "25" },
+            { name: "comments", value: "Too easy" },
+        ]));
+    }).then(function (args) {
+        test.ok(!args.a.hasOwnProperty("correct")); // NB: Never have correct
+        test.ok(args.a.hasOwnProperty("answer_time"));
+        test.equal(args.a.selected_answer, args.a.ordering.indexOf(1).toString());
+        test.deepEqual(args.a.student_answer, { choice: 1, comments: "Too easy", rating: 25 });
+
+    // Skipping the answer step and rating still leaves no choice
+    }).then(function (args) {
+        return(getQn(quiz, false));
+    }).then(function (args) {
+        return(setAns(quiz, [
+            { name: "rating", value: "-1" },
+            { name: "comments", value: "" },
+        ]));
+    }).then(function (args) {
+        test.deepEqual(args.a.student_answer, { comments: "", rating: -1 });
+
     }).then(function (args) {
         test.done();
     }).catch(function (err) {

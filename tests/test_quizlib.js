@@ -51,6 +51,16 @@ function MockAjaxApi() {
     // ...and twConfig.seedSubscriptions where an app build bundles a table
     this.seedFrom = null;
 
+    // As ajaxApi does it: a build with content bundled into it
+    this.isSeeded = function () {
+        return !!this.seedFrom;
+    };
+
+    // Content an app build shipped with, by URI. Served as soon as it is
+    // asked for rather than through block(), a bundled file being a local
+    // read that nothing waits on
+    this.bundle = {};
+
     // As ajaxApi does: where a content path resolves to. The same path
     // either way from here - which origin it lands on is ajaxapi's business,
     // and is tested there
@@ -62,9 +72,10 @@ function MockAjaxApi() {
         if (!this.syncTo) {
             return this.postJson(lecture.uri, lecture, extras);
         }
-        if (!lecture.questions) {
+        if (!lecture.questions || lecture.questions.length === 0) {
             // As ajaxApi does: a lecture we don't hold yet is a file in the
-            // bundle, and has no answers in it to send anywhere
+            // bundle, and has no answers in it to send anywhere - an empty
+            // question list being a lecture we don't hold
             return this.getJson(lecture.uri, extras);
         }
         // As ajaxApi does: a sync endpoint gets which lecture and what was
@@ -116,6 +127,10 @@ function MockAjaxApi() {
     }
 
     this.getJson = function (uri) {
+        if (this.bundle.hasOwnProperty(uri)) {
+            // A copy, as a fresh parse of the file would be
+            return Promise.resolve(JSON.parse(JSON.stringify(this.bundle[uri])));
+        }
         return this.block('GET ' + uri + ' ' + this.count++, undefined);
     }
 
@@ -585,23 +600,22 @@ module.exports.test_syncSubscriptionsUsesRegisteredSettings = function (test) {
     ] };
     var syncPromise;
 
-    // An app build: the table is bundled, the answers go to a sync endpoint
+    // An app build: bundled table and lectures, answers to a sync endpoint
     aa.seedFrom = 'ut:seed-subscriptions';
     aa.syncTo = '/sync';
+    // As @@quizdb-tutorial-dump writes a lecture that states no hist_sel of
+    // its own: no settings, no answerQueue
+    aa.bundle['ut:seedlec0'] = {
+        uri: 'ut:seedlec0',
+        title: 'Seeded lecture 0',
+        questions: [{uri: 'ut:question0', _type: 'regular', online_only: false}],
+    };
     quiz.ls.setItem('_student_registration', { settings: settings });
 
     syncPromise = quiz.syncSubscriptions({}, noProgress);
     return aa.waitForQueue(['GET ut:seed-subscriptions 0']).then(function () {
         // Registered already, so nothing was asked before the table
         aa.setResponse('GET ut:seed-subscriptions 0', seedTable);
-        return aa.waitForQueue(['GET ut:seedlec0 1']);
-    }).then(function () {
-        // As @@quizdb-tutorial-dump writes it: no settings, no answerQueue
-        aa.setResponse('GET ut:seedlec0 1', {
-            uri: 'ut:seedlec0',
-            title: 'Seeded lecture 0',
-            questions: [{uri: 'ut:question0', _type: 'regular', online_only: false}],
-        });
         return syncPromise;
     }).then(function () {
         test.deepEqual(quiz.ls.getItem('ut:seedlec0').settings, settings);
@@ -609,12 +623,12 @@ module.exports.test_syncSubscriptionsUsesRegisteredSettings = function (test) {
         // ...and a lecture that brought its own has them win, the rest
         // of the global ones still drilled under
         syncPromise = quiz.syncSubscriptions({ syncForce: true }, noProgress);
-        return aa.waitForQueue(['GET ut:seed-subscriptions 2']);
+        return aa.waitForQueue(['GET ut:seed-subscriptions 1']);
     }).then(function () {
-        aa.setResponse('GET ut:seed-subscriptions 2', seedTable);
-        return aa.waitForQueue(['POST /sync 3']);
+        aa.setResponse('GET ut:seed-subscriptions 1', seedTable);
+        return aa.waitForQueue(['POST /sync 2']);
     }).then(function () {
-        aa.setResponse('POST /sync 3', { settings: { hist_sel: '1' }, answerQueue: [] });
+        aa.setResponse('POST /sync 2', { settings: { hist_sel: '1' }, answerQueue: [] });
         return syncPromise;
     }).then(function () {
         test.deepEqual(quiz.ls.getItem('ut:seedlec0').settings, { hist_sel: '1', grade_nmin: '8' });
@@ -650,6 +664,141 @@ module.exports.test_syncLectureUsesTheSyncEndpoint = function (test) {
         aa.setResponse('POST /sync 0', { settings: {}, answerQueue: [] });
         return syncPromise;
     }).then(function () {
+        test.done();
+    })['catch'](function (err) {
+        console.log(err.stack);
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * syncLecture should read a bundled lecture back out of the bundle while it
+  * holds no questions, so an install that stored one before the dump listed
+  * its questions repairs itself
+  */
+module.exports.test_syncLectureRereadsABundledLectureWithNoQuestions = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var seedLecture = {
+        uri: 'ut:seedlec0',
+        title: 'Overview',
+        questions: [
+            {uri: 'ut:question0', _type: 'historical', chosen: 20, correct: 10, online_only: false},
+        ],
+        settings: { hist_sel: '1' },
+    };
+    var syncPromise;
+
+    // An app build: the answers go to a sync endpoint, the content is bundled
+    setTwConfig({ syncUri: '/sync', seedSubscriptions: 'ut:seed-subscriptions' });
+    aa.seedFrom = 'ut:seed-subscriptions';
+    aa.syncTo = '/sync';
+    aa.bundle['ut:seedlec0'] = seedLecture;
+
+    // What an install that opened this lecture before the dump carried its
+    // historical questions has in local storage: a lecture with nothing to
+    // ask, which iaa.js refuses with "Lecture has no questions"
+    // NB: quiz.ls, the JSON wrapper, as the app itself writes it
+    quiz.ls.setItem('ut:seedlec0', {
+        uri: 'ut:seedlec0',
+        title: 'Overview',
+        questions: [],
+        settings: { hist_sel: '1' },
+        answerQueue: [],
+    });
+
+    syncPromise = quiz.syncLecture('ut:seedlec0', {
+        skipQuestions: true,
+        skipCleanup: true,
+    });
+
+    // Nothing is sent to the sync endpoint: there are no answers in a
+    // lecture that could never ask a question
+    return syncPromise.then(function () {
+        test.deepEqual(aa.getQueue(), []);
+
+        // The questions are the bundle's, and what was stored is not
+        return quiz.ls.getLecture('ut:seedlec0');
+    }).then(function (lec) {
+        test.deepEqual(lec.questions, seedLecture.questions);
+        test.done();
+    })['catch'](function (err) {
+        console.log(err.stack);
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * Re-reading a lecture out of the bundle should keep whatever was answered
+  * in it, so a repair doesn't cost the student their work
+  */
+module.exports.test_syncLectureKeepsTheAnswerQueueWhenItRereadsALecture = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var answer = {
+        uri: 'ut:question0',
+        answer_time: 1792403615,
+        student_answer: 1,
+        correct: true,
+    };
+    var syncPromise;
+
+    setTwConfig({ syncUri: '/sync', seedSubscriptions: 'ut:seed-subscriptions' });
+    aa.seedFrom = 'ut:seed-subscriptions';
+    aa.syncTo = '/sync';
+    // As the dump writes a lecture: no answerQueue of its own, there being
+    // no student in it
+    aa.bundle['ut:seedlec0'] = {
+        uri: 'ut:seedlec0',
+        title: 'Overview',
+        questions: [
+            {uri: 'ut:question0', _type: 'historical', chosen: 20, correct: 10, online_only: false},
+        ],
+        settings: { hist_sel: '1' },
+    };
+
+    // A lecture with nothing to ask any more, but an answer still waiting to
+    // go up: whatever emptied its question list, the answer is the student's
+    quiz.ls.setItem('ut:seedlec0', {
+        uri: 'ut:seedlec0',
+        title: 'Overview',
+        questions: [],
+        settings: { hist_sel: '1' },
+        answerQueue: [answer],
+    });
+
+    // The answer is unsynced, so this one has something to send
+    syncPromise = quiz.syncLecture('ut:seedlec0', {
+        skipQuestions: true,
+        skipCleanup: true,
+    });
+
+    return aa.waitForQueue(['POST /sync 0']).then(function () {
+        test.deepEqual(aa.data['POST /sync 0'].answerQueue, [answer]);
+        aa.setResponse('POST /sync 0', {
+            settings: { hist_sel: '0' },
+            answerQueue: [Object.assign({}, answer, { synced: true })],
+        });
+        return syncPromise;
+    }).then(function () {
+        // The server has the answer now...
+        test.equal(quiz.ls.getItem('ut:seedlec0').answerQueue[0].synced, true);
+
+        // ...and the questions to ask are the bundle's, as is the hist_sel
+        // to ask them under - the one the sync reply carried describes the
+        // student, and the lecture's own describes the lecture
+        return quiz.ls.getLecture('ut:seedlec0');
+    }).then(function (lec) {
+        test.equal(lec.questions.length, 1);
+        test.equal(lec.settings.hist_sel, '1');
+        // NB: The entry the server gave back, running totals and all
+        test.equal(lec.answerQueue.length, 1);
+        test.equal(lec.answerQueue[0].uri, answer.uri);
+        test.equal(lec.answerQueue[0].synced, true);
         test.done();
     })['catch'](function (err) {
         console.log(err.stack);
@@ -695,9 +844,11 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
         };
     }
 
-    // An app build: the table is bundled, the answers go to a sync endpoint
+    // An app build: bundled table and lectures, answers to a sync endpoint
     aa.seedFrom = 'ut:seed-subscriptions';
     aa.syncTo = '/sync';
+    aa.bundle['ut:seedlec0'] = seedLecture(0);
+    aa.bundle['ut:seedlec1'] = seedLecture(1);
 
     // As page_start.js launches: register, then sync
     regPromise = quiz.registerStudent();
@@ -711,11 +862,8 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
     }).then(function () {
         aa.setResponse('GET ut:seed-subscriptions 1', seedTable);
 
-        // Every lecture the table names gets fetched, the questions don't
-        return aa.waitForQueue(['GET ut:seedlec0 2', 'GET ut:seedlec1 3']);
-    }).then(function () {
-        aa.setResponse('GET ut:seedlec0 2', seedLecture(0));
-        aa.setResponse('GET ut:seedlec1 3', seedLecture(1));
+        // The table is the only thing asked for: the lectures it names come
+        // out of the bundle, and their questions aren't fetched until asked
         return syncPromise;
 
     }).then(function () {
@@ -740,6 +888,13 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
         test.deepEqual(quiz.ls.getItem('ut:seedlec0').settings, {});
         test.equal(quiz.ls.getItem('ut:seedlec0').question_uri, undefined);
 
+        // The student's state is all that is stored: the content is in the
+        // app already, and a copy here is one more thing able to go stale
+        test.deepEqual(Object.keys(quiz.ls.getItem('ut:seedlec0')).sort(), [
+            'answerQueue',
+            'settings',
+        ]);
+
         // Nothing has been pre-fetched into the question cache
         test.deepEqual(Array.from(aa.listCached()).sort(), []);
 
@@ -749,9 +904,9 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
     // all-questions bundle to pull in
     }).then(function () {
         drillPromise = getQn(quiz, false);
-        return aa.waitForQueue(['GET ut:question0 4']);
+        return aa.waitForQueue(['GET ut:question0 2']);
     }).then(function () {
-        aa.setResponse('GET ut:question0 4', self.utQuestions['ut:question0']);
+        aa.setResponse('GET ut:question0 2', self.utQuestions['ut:question0']);
         return drillPromise;
     }).then(function (args) {
         test.equal(args.a.uri, 'ut:question0');
@@ -761,20 +916,20 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
     // answered in them
     }).then(function () {
         syncPromise = quiz.syncSubscriptions({}, noProgress);
-        return aa.waitForQueue(['GET ut:seed-subscriptions 5']);
+        return aa.waitForQueue(['GET ut:seed-subscriptions 3']);
     }).then(function () {
         // The table is all it asks for: registering is page_start.js's job,
         // once per launch, not this call's
-        aa.setResponse('GET ut:seed-subscriptions 5', seedTable);
+        aa.setResponse('GET ut:seed-subscriptions 3', seedTable);
 
         // ...and only the lecture with an answer in it has anything to say
-        return aa.waitForQueue(['POST /sync 6']);
+        return aa.waitForQueue(['POST /sync 4']);
     }).then(function () {
-        answer = aa.data['POST /sync 6'].answerQueue[0];
-        test.equal(aa.data['POST /sync 6'].uri, 'ut:seedlec0');
+        answer = aa.data['POST /sync 4'].answerQueue[0];
+        test.equal(aa.data['POST /sync 4'].uri, 'ut:seedlec0');
         test.equal(answer.uri, 'ut:question0');
 
-        aa.setResponse('POST /sync 6', {
+        aa.setResponse('POST /sync 4', {
             uri: 'ut:seedlec0',
             answerQueue: [Object.assign({}, answer, { synced: true })],
         });
@@ -786,9 +941,9 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
         test.equal(quiz.ls.getItem('ut:seedlec0').answerQueue.length, 1);
         test.equal(quiz.ls.getItem('ut:seedlec0').answerQueue[0].synced, true);
 
-        // The content the bundle gave us is still there: a sync endpoint
-        // doesn't send any back
-        test.equal(quiz.ls.getItem('ut:seedlec0').questions.length, 1);
+        // The content is still the bundle's to give, a sync endpoint
+        // sending none back and local storage keeping none
+        test.equal(quiz.ls.getItem('ut:seedlec0').questions, undefined);
 
         // Nothing bundled is garbage: the table it was listed in owns it
         return quiz.removeUnusedObjects();
@@ -803,6 +958,162 @@ module.exports.test_syncSubscriptionsFromBundledContent = function (test) {
     }).then(function () {
         test.done();
     }).catch(function (err) {
+        console.log(err.stack);
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * A bundled lecture's content comes out of the bundle every time, so an app
+  * update's content wins over whatever local storage was left holding
+  */
+module.exports.test_bundledContentWinsOverLocalStorage = function (test) {
+    var self = this;
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var drillPromise;
+
+    setTwConfig({ syncUri: '/sync', seedSubscriptions: 'ut:seed-subscriptions' });
+    aa.seedFrom = 'ut:seed-subscriptions';
+    aa.syncTo = '/sync';
+
+    // The lecture as this build ships it: a revision lecture, whose whole
+    // bank is the earlier lectures' questions
+    aa.bundle['ut:seedlec0'] = {
+        uri: 'ut:seedlec0',
+        title: 'Overview',
+        questions: [
+            {uri: 'ut:question0', _type: 'historical', chosen: 20, correct: 10, online_only: false},
+        ],
+        settings: { hist_sel: '1' },
+    };
+
+    // What an install from before that build has: the title and questions it
+    // shipped with then, and the hist_sel its last sync left behind - the
+    // sync endpoint sends the student's settings, and 0 is this deployment's
+    // default for a lecture that doesn't state one
+    quiz.ls.setItem('ut:seedlec0', {
+        title: 'Overview (old)',
+        questions: [
+            {uri: 'ut:questionGone', _type: 'regular', chosen: 1, correct: 0, online_only: false},
+        ],
+        settings: { hist_sel: '0', grade_nmin: '8' },
+        answerQueue: [],
+    });
+
+    return quiz.setCurrentLecture({ lecUri: 'ut:seedlec0' }).then(function (args) {
+        // The title is the bundle's
+        test.equal(args.lecTitle, 'Overview');
+
+        drillPromise = getQn(quiz, false);
+        return aa.waitForQueue(['GET ut:question0 0']);
+    }).then(function () {
+        aa.setResponse('GET ut:question0 0', self.utQuestions['ut:question0']);
+        return drillPromise;
+    }).then(function (args) {
+        // ...so are the questions. And it took the bundle's hist_sel to ask
+        // one at all: with the stored 0, iaa.js refuses a lecture whose
+        // questions are all historical
+        test.equal(args.a.uri, 'ut:question0');
+
+        return quiz.ls.getLecture('ut:seedlec0');
+    }).then(function (lec) {
+        test.equal(lec.settings.hist_sel, '1');
+        // The student's own settings are still drilled under the lecture's
+        test.equal(lec.settings.grade_nmin, '8');
+
+        // ...and the content that was stored is gone, rather than sitting
+        // there to be overridden again
+        test.deepEqual(Object.keys(quiz.ls.getItem('ut:seedlec0')).sort(), [
+            'answerQueue',
+            'settings',
+        ]);
+        test.done();
+    })['catch'](function (err) {
+        console.log(err.stack);
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * The start page summarises the student's work, so it reads local storage
+  * and not the bundle: the table names every lecture, and each one of those
+  * is a file of question listings in a seeded build
+  */
+module.exports.test_getAvailableLecturesReadsNoBundledContent = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+    var seedTable = { children: [
+        { id: 'tutorials/dept/tut0.json', title: 'UT seed tutorial', children: [
+            { uri: 'ut:seedlec0', title: 'Seeded lecture 0' },
+        ] },
+    ] };
+
+    setTwConfig({ syncUri: '/sync', seedSubscriptions: 'ut:seed-subscriptions' });
+    aa.seedFrom = 'ut:seed-subscriptions';
+    aa.syncTo = '/sync';
+    // NB: Nothing in aa.bundle, so reading a lecture out of it would block.
+    // Summarising one must not need to.
+    quiz.ls.setItem('_subscriptions', seedTable);
+    quiz.ls.setItem('ut:seedlec0', {
+        settings: {},
+        answerQueue: [{
+            uri: 'ut:question0',
+            answer_time: 1792403615,
+            correct: true,
+            synced: true,
+            lec_answered: 1,
+            lec_correct: 1,
+            grade_after: 3.5,
+        }],
+    });
+
+    return quiz.getAvailableLectures().then(function (subs) {
+        test.deepEqual(subs.lectures, {
+            'ut:seedlec0': {
+                grade: 'Answered 1 questions, 1 correctly.\nYour grade: 3.5',
+                synced: true,
+                // Not claimed: the questions are the app's files, but a
+                // seeded web deployment still fetches them
+                offline: false,
+            },
+        });
+        // Nothing was asked for, of the bundle or anything else
+        test.deepEqual(aa.getQueue(), []);
+        test.done();
+    })['catch'](function (err) {
+        console.log(err.stack);
+        test.fail(err);
+        test.done();
+    });
+};
+
+/**
+  * Without a bundle there is nowhere else to read the content from, so local
+  * storage goes on keeping it
+  */
+module.exports.test_localStorageKeepsTheContentWithoutABundle = function (test) {
+    var ls = new MockLocalStorage();
+    var aa = new MockAjaxApi();
+    var quiz = new Quiz(ls, aa);
+
+    // No seedSubscriptions, so these lectures came from the portal
+    return this.defaultLecture(quiz).then(function () {
+        return getQn(quiz, false);
+    }).then(function (args) {
+        return setAns(quiz, chooseAnswer(args, true));
+    }).then(function () {
+        var stored = quiz.ls.getItem('ut:lecture0');
+
+        test.equal(stored.questions.length, 3);
+        test.equal(stored.question_uri, 'ut:lecture0:all-questions');
+        test.equal(stored.answerQueue.length, 1);
+        test.done();
+    })['catch'](function (err) {
         console.log(err.stack);
         test.fail(err);
         test.done();

@@ -179,6 +179,31 @@ module.exports.test_syncLecture_fetchesALectureWeDontHoldFromTheBundle = functio
     test.done();
 };
 
+module.exports.test_syncLecture_fetchesALectureHeldWithNoQuestionsFromTheBundle = function (test) {
+    var captured = [];
+    global.window = { localStorage: fakeLocalStorage(), twConfig: {
+        portalRoot: 'https://tutor-web.example/',
+        seedSubscriptions: '/subscriptions.json',
+        syncUri: '/sync',
+    }, location: { href: 'https://tutorweb-quiz-app/start.html' } };
+
+    // An empty question list is a lecture we don't hold the content of, not
+    // one we hold and that is empty: an app that stored this lecture before
+    // the dump listed its historical questions has one, and re-reading the
+    // bundle is what repairs it. Nothing to send either way - a lecture with
+    // no question to ask has no answers in it.
+    new AjaxApi(fakeJqAjax(captured)).syncLecture({
+        uri: '/tutorials/dept/12.json',
+        answerQueue: [],
+        questions: [],
+        settings: { hist_sel: '1' },
+    });
+    test.equal(captured[0].url, 'https://tutorweb-quiz-app/tutorials/dept/12.json');
+    test.equal(captured[0].type, 'GET');
+    test.equal(captured[0].data, undefined, 'nothing to send with it');
+    test.done();
+};
+
 module.exports.test_syncLecture_aLectureWeDontHoldWithNoBundleComesFromThePortal = function (test) {
     var captured = [];
     global.window = { localStorage: fakeLocalStorage(), twConfig: {

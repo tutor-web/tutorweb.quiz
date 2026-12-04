@@ -6,6 +6,11 @@ const addResourcesToCache = async (resources) => {
 };
 
 const putInCache = async (request, response) => {
+  // NB: Only a response worth keeping. cordova.js, for one, is a 404 in a
+  // browser build, and cache-first would serve that 404 for ever
+  if (!response.ok) {
+    return;
+  }
   const cache = await caches.open(CACHE_NAME);
   await cache.put(request, response);
 };
@@ -75,6 +80,14 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   // Don't cache API calls
   if (event.request.url.indexOf('/quizdb') > -1 || event.request.url.indexOf('/@@quizdb') > -1) {
+      return;
+  }
+
+  // Cache the bundle this was built with and nothing else: anything else is
+  // answers on their way to a server, or content that server still owns.
+  // NB: cache.put() throws on a non-GET, inside waitUntil() where it would
+  // reject out of sight
+  if (event.request.method !== 'GET' || new URL(event.request.url).origin !== self.location.origin) {
       return;
   }
 
